@@ -70,6 +70,7 @@ static void MX_SPI1_Init(void);
 static void MX_USART4_UART_Init(void);
 /* USER CODE BEGIN PFP */
 void printk(const char*, ...);
+int write_callback(void *ctx, const unsigned char *buf, int len);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -114,87 +115,170 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
 
-  // #################################" Compressing text to GZIP "################################# //
+  // #################################" Compressing text to GZIP (Streaming) "################################# //
+
+#define DICT_SIZE     2048
+#define CHUNK_SIZE    256
+#define HASH_BITS     9
+#define OUTBUF_SIZE   256
 
   fres = f_mount(&FatFs, "", 1); // 1 -> Mount now
 
   	  if (fres == FR_OK) {
-  		  printk("\n Compressing \n");
+  		  printk("\n Compressing (Streaming) \n");
   	      printk("\n Mount SDCard \n");
 
-		  const char *data					= "I hate Java Programming Language ! \n"
-		  " Because it's way way way way way way way way, very way way way way, super way way way way way way toooooooooooooo verbose.";
+		  const char *source_name 		= "demo.txt";
+		  const char *destination_name 	= "demo.gz";
 
-
-		  const char *destination_name 		= "demo.gz";
-
-  	      struct uzlib_comp 	comp					= {0};
-  	      unsigned long 		file_size				=  0;
-  	      size_t 				len 					= strlen(data);
-
-  	      comp.dict_size 								= 32768;
-  	      comp.hash_bits 								= 10;
-
-  	      size_t hash_size = sizeof(uzlib_hash_entry_t) * (1 << comp.hash_bits);
-  	      comp.hash_table = malloc(hash_size);
-
-  	      if (comp.hash_table == NULL) {
-  	    	printk("\n Memory allocation error \n");
+  	      // Open source file
+  	      FIL src_fil;
+  	      fres = f_open(&src_fil, source_name, FA_READ);
+  	      if (fres != FR_OK) {
+  	    	printk("\n Error opening source file: %d\n", fres);
+  	    	f_mount(NULL, "", 0);
   	    	return -1;
   	      }
 
-  	      memset(comp.hash_table, 0, hash_size);
+  	      // Get source file size for CRC calculation
+  	      unsigned long src_len = f_size(&src_fil);
 
-  	      zlib_start_block(&comp);
-  	      uzlib_compress(&comp, (const unsigned char*) data, len);
-  	      zlib_finish_block(&comp);
+  	      // Allocate buffers
+  	      uint8_t *window = malloc(DICT_SIZE + CHUNK_SIZE);
+  	      uint8_t *outbuf = malloc(OUTBUF_SIZE);
+  	      uzlib_hash_entry_t *hash_table = malloc(sizeof(uzlib_hash_entry_t) * (1 << HASH_BITS));
 
-  	      printk("\n Data : %s  \n ( %lu  bytes ) \n",data, (uint32_t)strlen(data));
-  	      printk("\n Compressed data to : to %u  bytes \n", comp.outlen);
-
-  	      fres = f_open(&fil, destination_name,
-  	                          FA_WRITE | FA_OPEN_ALWAYS | FA_CREATE_ALWAYS);
-
-  	      if (fres == FR_OK) {
-
-  	          // Create File Header
-  	          uint32_t 	mtime 		 = 720489600; 		// 	Initial release GZIP 31 October 1992;
-
-  	          f_putc(0x1f, &fil);						//	Magic Number
-  	          f_putc(0x8b, &fil);						//	Magic Number
-  	          f_putc(0x08, &fil); 						//	Compression Method
-#ifdef FNAME_ENABLE
-  	          f_putc(0x08, &fil); 						//	File Flags  FNAME : 0x08 ->	The file contains an original file name string
-#else
-  	          f_putc(0x00, &fil); 						//	File Flags
-#endif
-  	          fres = f_write(&fil, &mtime, sizeof(mtime), &bw);  // Set File timestamp
-
-  	          f_putc(0x04, &fil); 						//	XFL
-  	          f_putc(0x03, &fil);						//	OS
-
-#ifdef FNAME_ENABLE
-  	          // Create Payload
-  			  const char *orginal_name 			= "demo.txt";
-  	          fres = f_write(&fil, orginal_name, strlen(orginal_name), &bw);
-  	          f_putc(0x00, &fil); 	  					//	EOF
-#endif
-
-  	          fres = f_write(&fil, comp.outbuf, comp.outlen, &bw);
-
-  	          uint32_t crc = ~uzlib_crc32(data, len, ~0);	// Calculate CRC
-
-  	          fres = f_write(&fil, &crc,sizeof(crc), &bw);	// Add CRC
-
-  	          fres = f_write(&fil, &len, sizeof(len), &bw);	// Add original length
-
-  	          // Close file
-  	          file_size = f_size(&fil);
-  	          f_close(&fil);
-
+  	      if (window == NULL || outbuf == NULL || hash_table == NULL) {
+  	    	printk("\n Memory allocation error \n");
+  	    	if (window) free(window);
+  	    	if (outbuf) free(outbuf);
+  	    	if (hash_table) free(hash_table);
+  	    	f_close(&src_fil);
+  	    	f_mount(NULL, "", 0);
+  	    	return -1;
   	      }
 
-  	      printk("\n Successfully generated!  %s ( %u bytes ) \n",destination_name, file_size);
+  	      // Initialize compression structure
+  	      struct uzlib_comp comp = {0};
+  	      comp.dict_size = DICT_SIZE;
+  	      comp.hash_bits = HASH_BITS;
+  	      comp.hash_table = hash_table;
+  	      memset(comp.hash_table, 0, sizeof(uzlib_hash_entry_t) * (1 << HASH_BITS));
+  	      comp.outbuf = outbuf;
+  	      comp.outsize = OUTBUF_SIZE;
+  	      comp.outlen = 0;
+
+  	      // Open destination file
+  	      fres = f_open(&fil, destination_name, FA_WRITE | FA_OPEN_ALWAYS | FA_CREATE_ALWAYS);
+  	      if (fres != FR_OK) {
+  	    	printk("\n Error opening destination file: %d\n", fres);
+  	    	free(window);
+  	    	free(outbuf);
+  	    	free(hash_table);
+  	    	f_close(&src_fil);
+  	    	f_mount(NULL, "", 0);
+  	    	return -1;
+  	      }
+
+  	      // Write GZIP header
+  	      uint32_t mtime = 720489600;
+  	      f_putc(0x1f, &fil);
+  	      f_putc(0x8b, &fil);
+  	      f_putc(0x08, &fil);
+  	      f_putc(0x00, &fil);
+  	      f_write(&fil, &mtime, sizeof(mtime), &bw);
+  	      f_putc(0x04, &fil);
+  	      f_putc(0x03, &fil);
+
+	      comp.out_cb = write_callback;
+	      comp.out_cb_ctx = &fil;
+
+  	      // Start compression
+  	      zlib_start_block(&comp);
+
+  	      // Streaming loop
+  	      uint8_t *cursor = window;
+  	      size_t buf_used = 0;
+  	      int error = 0;
+
+  	      while (!error) {
+  	    	  UINT br;
+  	    	  fres = f_read(&src_fil, window + buf_used, CHUNK_SIZE, &br);
+
+  	    	  if (br == 0) {
+  	    		  // EOF - final compression with remaining data
+  	    		  size_t remaining = (window + buf_used) - cursor;
+  	    		  if (remaining > 0) {
+  	    			  uzlib_compress(&comp, cursor, remaining, 1);
+  	    		  }
+  	    		  break;
+  	    	  }
+
+  	    	  buf_used += br;
+
+  	    	  // Compress from cursor to end of valid data
+  	    	  size_t src_len = (window + buf_used) - cursor;
+  	    	  unsigned consumed = uzlib_compress(&comp, cursor, src_len, 0);
+
+  	    	  // Check for callback error
+  	    	  if (comp.out_cb_error) {
+  	    		  printk("\n Write error during compression\n");
+  	    		  error = 1;
+  	    		  break;
+  	    	  }
+
+  	    	  // Advance cursor past consumed bytes
+  	    	  cursor += consumed;
+
+  	    	  // Calculate unconsumed bytes
+  	    	  size_t unconsumed = (window + buf_used) - cursor;
+
+  	    	  // Check if shift needed
+  	    	  if ((cursor - window) + CHUNK_SIZE > DICT_SIZE + CHUNK_SIZE) {
+  	    		  size_t shift_bytes = cursor - window;
+  	    		  uzlib_hash_shift(&comp, shift_bytes, window);
+  	    		  memmove(window, cursor, unconsumed);
+  	    		  cursor = window;
+  	    		  buf_used = unconsumed;
+  	    	  }
+  	      }
+
+  	      // Finish compression block
+  	      zlib_finish_block(&comp);
+
+  	      // Final flush for partial buffer
+  	      if (comp.outlen > 0) {
+  	    	  if (comp.out_cb(comp.out_cb_ctx, comp.outbuf, comp.outlen) != 0) {
+  	    		  printk("\n Error during final flush\n");
+  	    		  error = 1;
+  	    	  }
+  	      }
+
+  	      if (!error) {
+	    	  // Calculate and write CRC
+	    	  uint32_t crc = ~uzlib_crc32(NULL, 0, ~0);  // Initialize CRC
+	    	  f_rewind(&src_fil);
+	    	  uint8_t crc_buf[CHUNK_SIZE];
+	    	  UINT crc_br;
+	    	  while ((f_read(&src_fil, crc_buf, CHUNK_SIZE, &crc_br) == FR_OK) && (crc_br > 0)) {
+	    		  crc = ~uzlib_crc32(crc_buf, crc_br, ~crc);
+	    	  }
+
+	    	  f_write(&fil, &crc, sizeof(crc), &bw);
+	    	  f_write(&fil, &src_len, sizeof(src_len), &bw);
+
+  	    	  unsigned long file_size = f_size(&fil);
+	    	  printk("\n Successfully compressed! %s -> %s (%lu bytes)\n", source_name, destination_name, file_size);
+	      } else {
+  	    	  printk("\n Compression failed\n");
+  	      }
+
+  	      // Cleanup
+  	      f_close(&fil);
+  	      f_close(&src_fil);
+  	      free(window);
+  	      free(outbuf);
+  	      free(hash_table);
 
   	  }
   	  f_mount(NULL, "", 0);
@@ -654,6 +738,17 @@ void printk(const char *fmt, ...)
 	HAL_UART_Transmit(&huart4, (uint8_t*) buffer, len, -1);
 }
 
+int write_callback(void *ctx, const unsigned char *buf, int len)
+{
+	if (len == 0) return 0;
+	FIL *f = (FIL *)ctx;
+	UINT bytes_written;
+	FRESULT res = f_write(f, buf, len, &bytes_written);
+	if (res != FR_OK || bytes_written != (UINT)len) {
+		return -1;
+	}
+	return 0;
+}
 
 /* USER CODE END 4 */
 
